@@ -7,151 +7,103 @@ document.addEventListener('DOMContentLoaded', () => {
     const channelLimitInput = document.getElementById('channelLimit');
     const clearMemBtn = document.getElementById('clearMemBtn');
 
-    // Load saved data and settings
-    chrome.storage.sync.get({ sources: [], vidLimit: 15, channelLimit: 20 }, (data) => {
+    const pinInputs = [document.getElementById('pin1'), document.getElementById('pin2'), document.getElementById('pin3')];
+    const savePinsBtn = document.getElementById('savePinsBtn');
+
+    // Load Data
+    chrome.storage.sync.get({ sources: [], vidLimit: 15, channelLimit: 20, pinnedVideos: [] }, (data) => {
         data.sources.forEach(src => addListItem(src));
         vidLimitInput.value = data.vidLimit;
         channelLimitInput.value = data.channelLimit;
+        data.pinnedVideos.forEach((vid, i) => { if(vid) pinInputs[i].value = vid.link; });
     });
 
-    // Save limits on change (UPDATED MAX TO 50)
-    vidLimitInput.addEventListener('change', (e) => {
-        let val = parseInt(e.target.value);
-        if (val < 1) val = 1;
-        if (val > 50) val = 50;
-        chrome.storage.sync.set({ vidLimit: val });
-    });
+    // Save Settings
+    vidLimitInput.onchange = (e) => chrome.storage.sync.set({ vidLimit: parseInt(e.target.value) });
+    channelLimitInput.onchange = (e) => chrome.storage.sync.set({ channelLimit: parseInt(e.target.value) });
 
-    channelLimitInput.addEventListener('change', (e) => {
-        let val = parseInt(e.target.value);
-        if (val < 1) val = 1;
-        chrome.storage.sync.set({ channelLimit: val });
-    });
+    // Save Pins
+    savePinsBtn.onclick = async () => {
+        savePinsBtn.textContent = "Processing...";
+        const pinnedVideos = [];
+        for (const inp of pinInputs) {
+            const url = inp.value.trim();
+            if (!url) { pinnedVideos.push(null); continue; }
+            try {
+                const res = await fetch(`https://www.youtube.com/oembed?url=${url}&format=json`);
+                const d = await res.json();
+                pinnedVideos.push({ link: url, title: d.title, author: d.author_name, thumbnail: d.thumbnail_url, id: url.split('v=')[1]?.split('&')[0] || url.split('/').pop() });
+            } catch (e) { pinnedVideos.push(null); }
+        }
+        chrome.storage.sync.set({ pinnedVideos }, () => {
+            savePinsBtn.textContent = "Pins Updated!";
+            setTimeout(() => savePinsBtn.textContent = "Update Pins", 2000);
+        });
+    };
 
-    // Clear Memory logic
-    clearMemBtn.addEventListener('click', () => {
-        if(confirm("Are you sure? This will un-dim all watched videos and bring back hidden videos. Your channels will NOT be deleted.")) {
+    clearMemBtn.onclick = () => {
+        if(confirm("Clear watched history and hidden videos?")) {
             chrome.storage.local.set({ visitedLinks: [], hiddenLinks: [] }, () => {
                 clearMemBtn.textContent = "Cleared!";
-                setTimeout(() => clearMemBtn.textContent = "Clear Watched Memory", 2000);
+                setTimeout(() => clearMemBtn.textContent = "Clear Memory", 2000);
             });
         }
-    });
+    };
 
-    // Add source logic
-    addBtn.addEventListener('click', async () => {
+    addBtn.onclick = async () => {
         let url = input.value.trim();
         if (!url) return;
-
-        status.textContent = "Analyzing link...";
-        let type = null;
+        status.textContent = "Analyzing...";
+        let type = url.includes('list=') ? 'playlist' : 'channel';
         let extractedId = null;
 
-        if (url.includes('list=')) {
-            type = 'playlist';
-            extractedId = new URL(url).searchParams.get('list');
-        } else if (url.includes('@')) {
-            type = 'channel';
+        if (type === 'playlist') extractedId = new URL(url).searchParams.get('list');
+        else if (url.includes('@')) {
             const handle = url.substring(url.indexOf('@')).split('/')[0].split('?')[0];
-            try {
-                const res = await fetch(`https://www.youtube.com/${handle}`);
-                const text = await res.text();
-                const match = text.match(/"externalId":"(UC[^"]+)"/);
-                if (match && match[1]) extractedId = match[1];
-            } catch (e) {
-                status.textContent = "Could not resolve handle.";
-                return;
-            }
-        } else if (url.includes('/channel/')) {
-            type = 'channel';
-            extractedId = url.split('/channel/')[1].split('/')[0].split('?')[0];
+            const res = await fetch(`https://www.youtube.com/${handle}`);
+            const text = await res.text();
+            extractedId = text.match(/"externalId":"(UC[^"]+)"/)?.[1];
         }
 
-        if (!extractedId) {
-            status.textContent = "Invalid URL.";
-            return;
-        }
+        if (!extractedId) { status.textContent = "Invalid URL."; return; }
 
         chrome.storage.sync.get({ sources: [], channelLimit: 20 }, async (data) => {
-            const sources = data.sources;
-            if (type === 'channel') {
-                const currentChannelCount = sources.filter(s => s.type === 'channel').length;
-                if (currentChannelCount >= data.channelLimit) {
-                    status.textContent = `Limit reached! Max ${data.channelLimit} channels.`;
-                    return;
-                }
+            if (type === 'channel' && data.sources.filter(s => s.type === 'channel').length >= data.channelLimit) {
+                status.textContent = "Channel limit reached."; return;
             }
-
-            status.textContent = "Fetching details...";
 
             try {
-                const rssUrl = type === 'playlist'
-                    ? `https://www.youtube.com/feeds/videos.xml?playlist_id=${extractedId}`
-                    : `https://www.youtube.com/feeds/videos.xml?channel_id=${extractedId}`;
-
+                const rssUrl = `https://www.youtube.com/feeds/videos.xml?${type === 'playlist' ? 'playlist_id' : 'channel_id'}=${extractedId}`;
                 const res = await fetch(rssUrl);
-                if (!res.ok) throw new Error("RSS Failed");
+                const xml = new DOMParser().parseFromString(await res.text(), "text/xml");
+                const title = xml.querySelector("feed > title").textContent;
+                const author = xml.querySelector("feed > author > name")?.textContent || "YouTube";
 
-                const text = await res.text();
-                const xml = new DOMParser().parseFromString(text, "text/xml");
-
-                const feedTitle = xml.querySelector("feed > title").textContent;
-                const authorName = xml.querySelector("feed > author > name") ? xml.querySelector("feed > author > name").textContent : "Unknown";
-
-                let thumbnail = "";
-                const firstEntry = xml.querySelector("entry");
-                if(firstEntry) {
-                    const media = firstEntry.getElementsByTagNameNS('*', 'thumbnail')[0];
-                    if(media) thumbnail = media.getAttribute('url');
-                }
-
-                let avatarUrl = "https://www.gravatar.com/avatar/00000000?d=mp";
+                let avatarUrl = "https://www.gravatar.com/avatar/000?d=mp";
                 if (type === 'channel') {
-                    try {
-                        const htmlRes = await fetch(`https://www.youtube.com/channel/${extractedId}`);
-                        const htmlText = await htmlRes.text();
-                        const avatarMatch = htmlText.match(/<meta property="og:image" content="([^"]+)"/);
-                        if (avatarMatch && avatarMatch[1]) avatarUrl = avatarMatch[1];
-                    } catch(e) {}
+                    const hRes = await fetch(`https://www.youtube.com/channel/${extractedId}`);
+                    avatarUrl = (await hRes.text()).match(/<meta property="og:image" content="([^"]+)"/)?.[1] || avatarUrl;
                 }
 
-                const label = type === 'playlist' ? `${authorName} : ${feedTitle}` : feedTitle;
-                const sourceObj = { type, id: extractedId, label, thumbnail, avatarUrl };
-
-                if (!sources.find(s => s.id === sourceObj.id)) {
+                const sourceObj = { type, id: extractedId, label: type === 'playlist' ? `${author} : ${title}` : title, avatarUrl, thumbnail: "" };
+                const sources = data.sources;
+                if (!sources.find(s => s.id === extractedId)) {
                     sources.push(sourceObj);
-                    chrome.storage.sync.set({ sources: sources }, () => {
-                        addListItem(sourceObj);
-                        input.value = '';
-                        status.textContent = "Added successfully!";
-                        setTimeout(() => status.textContent = "", 2000);
-                    });
-                } else {
-                    status.textContent = "Already in your feed.";
+                    chrome.storage.sync.set({ sources }, () => { addListItem(sourceObj); input.value = ''; status.textContent = "Added!"; });
                 }
-
-            } catch (e) {
-                status.textContent = "Error fetching YouTube data.";
-            }
+            } catch (e) { status.textContent = "Error fetching data."; }
         });
-    });
+    };
 
     function addListItem(source) {
         const li = document.createElement('li');
-        li.innerHTML = `<span>${source.label} <br><small style="color:gray; font-weight:normal;">${source.type.toUpperCase()}</small></span>`;
-
-        const removeSpan = document.createElement('span');
-        removeSpan.textContent = 'X';
-        removeSpan.className = 'remove-btn';
-        removeSpan.onclick = () => {
-            chrome.storage.sync.get({ sources: [] }, (data) => {
-                const updatedSources = data.sources.filter(item => item.id !== source.id);
-                chrome.storage.sync.set({ sources: updatedSources }, () => {
-                    li.remove();
-                });
+        li.innerHTML = `${source.label.substring(0, 30)}... <span class="remove-btn">X</span>`;
+        li.querySelector('.remove-btn').onclick = () => {
+            chrome.storage.sync.get({ sources: [] }, (d) => {
+                const filtered = d.sources.filter(s => s.id !== source.id);
+                chrome.storage.sync.set({ sources: filtered }, () => li.remove());
             });
         };
-        li.appendChild(removeSpan);
         list.appendChild(li);
     }
 });

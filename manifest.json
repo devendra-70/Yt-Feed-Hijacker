@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "YouTube Feed Hijacker",
-  "version": "2.0",
-  "description": "Replaces the YouTube homepage with a custom feed from specific channels or playlists.",
+  "name": "YouTube Feed Hijacker Pro",
+  "version": "3.0",
+  "description": "A fully customized YouTube homepage with deep-search scraping and video pinning.",
   "permissions": ["storage", "unlimitedStorage"],
   "host_permissions": ["*://*.youtube.com/*"],
   "action": {

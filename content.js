@@ -1,11 +1,13 @@
+// --- 1. GLOBAL STATE & CONFIG ---
 let cachedFeedHTML = null;
 let isFetching = false;
 let lastFetchTime = 0;
-const CACHE_TIME_LIMIT = 10 * 60 * 1000;
+const CACHE_TIME_LIMIT = 10 * 60 * 1000; // 10 Minutes
 let globalUnshuffledVideos = [];
 
+// Monitor changes to settings/sources to trigger a rebuild
 chrome.storage.onChanged.addListener((changes) => {
-    if (changes.sources || changes.vidLimit) {
+    if (changes.sources || changes.vidLimit || changes.pinnedVideos) {
         cachedFeedHTML = null;
         if (window.location.pathname === '/') hijackFeed();
     }
@@ -17,6 +19,8 @@ function forceRefresh() {
     hijackFeed();
 }
 
+// --- 2. DYNAMIC GRID RENDERER ---
+// Updates ONLY the channels section without a full page wipe
 function refreshChannelsGridOnly(newlyAddedVideos = [], targetChannelId = null) {
     chrome.storage.sync.get({ sources: [], vidLimit: 15 }, (data) => {
         chrome.storage.local.get({ localVideoDB: {}, hiddenLinks: [], visitedLinks: [] }, (localData) => {
@@ -29,6 +33,7 @@ function refreshChannelsGridOnly(newlyAddedVideos = [], targetChannelId = null) 
 
                 let selectedForChannel = [];
 
+                // Logic to pin newly scraped videos to the top of their channel's pool
                 if (source.id === targetChannelId && newlyAddedVideos.length > 0) {
                     let prioritized = validVideos.filter(v => newlyAddedVideos.some(n => n.id === v.id));
                     let others = validVideos.filter(v => !newlyAddedVideos.some(n => n.id === v.id));
@@ -41,6 +46,7 @@ function refreshChannelsGridOnly(newlyAddedVideos = [], targetChannelId = null) 
 
                 globalUnshuffledVideos.push(...selectedForChannel);
 
+                // Update the Progress Ring
                 const ringElement = document.querySelector(`.avatar-ring[data-channel="${source.id}"]`);
                 if (ringElement) {
                     const watchedVideos = selectedForChannel.filter(v => localData.visitedLinks.includes(v.link)).length;
@@ -49,6 +55,7 @@ function refreshChannelsGridOnly(newlyAddedVideos = [], targetChannelId = null) 
                 }
             });
 
+            // Global display logic
             let finalGridVideos = [];
             if (newlyAddedVideos.length > 0) {
                 let prioritizedGlobal = globalUnshuffledVideos.filter(v => newlyAddedVideos.some(n => n.id === v.id));
@@ -94,10 +101,10 @@ function renderVideoGrid(videos, visitedLinks) {
             </div>
         `;
     });
-    html += `</div>`;
-    return html;
+    return html + `</div>`;
 }
 
+// --- 3. INJECT STYLES ---
 const style = document.createElement('style');
 style.textContent = `
     ytd-browse[page-subtype="home"] ytd-rich-grid-renderer { display: none !important; }
@@ -127,6 +134,7 @@ style.textContent = `
 `;
 document.documentElement.appendChild(style);
 
+// --- 4. DEEP SEARCH SCRAPER ENGINE ---
 function generateDeepSearchQuery() {
     const queryTypes = [
         () => {
@@ -158,16 +166,13 @@ async function scrapeChannelVideos(channelId) {
                 const json = JSON.parse(dataMatch[1]);
                 function findVideos(obj) {
                     if (!obj) return;
-                    // ANTI-SHORTS: Ensure we only grab videoRenderer (long form) and check duration
                     if (obj.videoRenderer && obj.videoRenderer.lengthText) {
                         const duration = obj.videoRenderer.lengthText.simpleText || "";
-                        // If duration starts with "0:", it's likely a Short (< 1 minute). Skip it.
-                        if (duration.startsWith("0:") && duration.split(":").length === 2) return;
+                        if (duration.startsWith("0:") && duration.split(":").length === 2) return; // Anti-Shorts check
 
                         const vr = obj.videoRenderer;
                         videos.push({
-                            id: vr.videoId,
-                            title: vr.title?.runs[0]?.text || "Unknown",
+                            id: vr.videoId, title: vr.title?.runs[0]?.text || "Unknown",
                             link: `https://www.youtube.com/watch?v=${vr.videoId}`,
                             author: vr.ownerText?.runs[0]?.text || "Unknown",
                             thumbnail: vr.thumbnail?.thumbnails?.slice(-1)[0]?.url || "",
@@ -180,14 +185,14 @@ async function scrapeChannelVideos(channelId) {
             }
             return videos;
         });
-
         const results = await Promise.all(fetchScrapes);
         return [...results[0], ...results[1], ...results[2]];
-
     } catch(e) { return []; }
 }
 
+// --- 5. EVENT DELEGATION (CAPTURE PHASE) ---
 document.addEventListener('click', async (e) => {
+    // A. Not Interested Logic
     if (e.target.classList.contains('not-interested-btn')) {
         e.preventDefault(); e.stopPropagation();
         const linkToHide = e.target.getAttribute('data-link');
@@ -202,6 +207,7 @@ document.addEventListener('click', async (e) => {
         return;
     }
 
+    // B. Fetch More Logic
     if (e.target.classList.contains('fetch-btn')) {
         e.preventDefault(); e.stopPropagation();
         const channelId = e.target.getAttribute('data-id');
@@ -237,6 +243,7 @@ document.addEventListener('click', async (e) => {
         return;
     }
 
+    // C. Visit Tracker
     const linkElement = e.target.closest('a.custom-video-link');
     if (linkElement && window.location.pathname === '/') {
         const href = linkElement.getAttribute('href');
@@ -252,9 +259,10 @@ document.addEventListener('click', async (e) => {
             }
         });
     }
-}, true);
+}, true); // Capture Phase fixes YouTube redirection
 
 
+// --- 6. DATABASE SYNC & RSS FETCHER ---
 async function syncVideoDatabase(channels) {
     return new Promise((resolve) => {
         chrome.storage.local.get({ localVideoDB: {} }, async (data) => {
@@ -263,18 +271,15 @@ async function syncVideoDatabase(channels) {
             const fetchPromises = channels.map(async (source) => {
                 try {
                     const response = await fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${source.id}`);
-                    const text = await response.text();
-                    const xml = new DOMParser().parseFromString(text, "text/xml");
+                    const xml = new DOMParser().parseFromString(await response.text(), "text/xml");
 
                     let fetchedVideos = [];
-                    const entries = xml.querySelectorAll("entry");
-                    entries.forEach(entry => {
+                    xml.querySelectorAll("entry").forEach(entry => {
                         const media = entry.getElementsByTagNameNS('*', 'group')[0];
                         if (media) {
                             const link = entry.querySelector("link").getAttribute("href");
-                            const videoId = link.split('v=')[1];
                             fetchedVideos.push({
-                                id: videoId, title: entry.querySelector("title").textContent, link: link,
+                                id: link.split('v=')[1], title: entry.querySelector("title").textContent, link: link,
                                 author: entry.querySelector("author name").textContent,
                                 thumbnail: media.getElementsByTagNameNS('*', 'thumbnail')[0].getAttribute('url'),
                                 date: new Date(entry.querySelector("published").textContent).getTime()
@@ -282,13 +287,11 @@ async function syncVideoDatabase(channels) {
                         }
                     });
 
-                    // ANTI-SHORTS: Use a more reliable redirect check
+                    // Anti-Shorts redirect check
                     const nonShortsPromises = fetchedVideos.map(async (v) => {
                         try {
                             const res = await fetch(`https://www.youtube.com/shorts/${v.id}`);
-                            const html = await res.text();
-                            // If the page content specifically mentions /watch, it redirected properly.
-                            return html.includes('watch?v=') ? v : null;
+                            return (await res.text()).includes('watch?v=') ? v : null;
                         } catch(e) { return v; }
                     });
 
@@ -296,13 +299,11 @@ async function syncVideoDatabase(channels) {
 
                     if (!db[source.id]) db[source.id] = [];
                     const existingLinks = new Set(db[source.id].map(v => v.link));
-                    fetchedVideos.forEach(v => {
-                        if (!existingLinks.has(v.link)) db[source.id].push(v);
-                    });
+                    fetchedVideos.forEach(v => { if (!existingLinks.has(v.link)) db[source.id].push(v); });
+                    db[source.id].sort((a, b) => b.date - a.date);
+                    if (db[source.id].length > 1500) db[source.id] = db[source.id].slice(0, 1500);
 
-                    if (db[source.id].length > 1500) db[source.id] = db[source.id].slice(db[source.id].length - 1500);
-
-                } catch (error) { console.error("Database sync failed for: ", source.id); }
+                } catch (error) { console.error("Sync failed for: ", source.id); }
             });
 
             await Promise.all(fetchPromises);
@@ -311,14 +312,9 @@ async function syncVideoDatabase(channels) {
     });
 }
 
+// --- 7. MAIN ENGINE ---
 async function hijackFeed() {
-    if (window.location.pathname !== '/') {
-        const existingFeed = document.getElementById('my-custom-feed');
-        if (existingFeed) existingFeed.style.display = 'none';
-        return;
-    }
-
-    if (!chrome.runtime?.id) return;
+    if (window.location.pathname !== '/' || !chrome.runtime?.id) return;
 
     const contentArea = await waitForElement('#primary');
     if (!contentArea) return;
@@ -332,122 +328,92 @@ async function hijackFeed() {
     }
     customFeed.style.display = 'block';
 
-    const now = Date.now();
-    if (cachedFeedHTML && (now - lastFetchTime < CACHE_TIME_LIMIT)) {
+    if (cachedFeedHTML && (Date.now() - lastFetchTime < CACHE_TIME_LIMIT)) {
         customFeed.innerHTML = cachedFeedHTML;
-        const refreshBtn = document.getElementById('custom-refresh-btn');
-        if (refreshBtn) refreshBtn.onclick = forceRefresh;
+        document.getElementById('custom-refresh-btn').onclick = forceRefresh;
         return;
     }
 
     if (isFetching) return;
     isFetching = true;
+    customFeed.innerHTML = '<h3 style="color:var(--yt-spec-text-secondary); padding:20px;">Refreshing Feed...</h3>';
 
-    customFeed.innerHTML = '<h3 style="color:var(--yt-spec-text-secondary); padding:20px;">Fetching latest videos...</h3>';
-
-    chrome.storage.sync.get({ sources: [], vidLimit: 15 }, async (data) => {
+    chrome.storage.sync.get({ sources: [], vidLimit: 15, pinnedVideos: [] }, async (data) => {
         chrome.storage.local.get({ visitedLinks: [], hiddenLinks: [] }, async (localData) => {
-            if (data.sources.length === 0) {
-                customFeed.innerHTML = '<h2 class="custom-section-header">Your feed is empty.</h2>';
+            if (data.sources.length === 0 && data.pinnedVideos.filter(p => p).length === 0) {
+                customFeed.innerHTML = '<h2 class="custom-section-header">Your feed is empty. Add links in the extension popup.</h2>';
                 isFetching = false; return;
             }
 
-            const visitedLinks = localData.visitedLinks;
-            const hiddenLinks = localData.hiddenLinks;
-            const vidLimit = data.vidLimit;
-
-            const channels = data.sources.filter(s => s.type === 'channel');
-            const playlists = data.sources.filter(s => s.type === 'playlist');
-
-            let feedHTML = `
-                <div style="display: flex; justify-content: space-between; align-items: center; margin: 10px 0 24px 0;">
+            let feedHTML = `<div style="display: flex; justify-content: space-between; align-items: center; margin: 10px 0 24px 0;">
                     <h2 class="custom-section-header" style="width: auto;">Your Feed</h2>
                     <button id="custom-refresh-btn" class="icon-btn">↻ Refresh</button>
-                </div>
-            `;
+                </div>`;
 
-            if (playlists.length > 0) {
-                feedHTML += `<div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 20px; margin-bottom: 40px;">`;
-                playlists.forEach(pl => {
-                    feedHTML += `
-                        <a href="/playlist?list=${pl.id}" style="display: flex; flex-direction: column; gap: 12px; text-decoration: none;">
-                            <div style="position: relative;">
-                                <img src="${pl.thumbnail}" style="width: 100%; border-radius: 12px; object-fit: cover; aspect-ratio: 16/9; background-color: #222;">
-                                <div class="custom-playlist-overlay"><svg height="16" viewBox="0 0 24 24" width="16" focusable="false" style="fill: white;"><path d="M22 7H2v1h20V7zm-9 5H2v-1h11v1zm0 4H2v-1h11v1zm2 3v-8l7 4-7 4z"></path></svg> View full playlist</div>
-                            </div>
-                            <span style="color: var(--yt-spec-text-primary, #fff); font-family: 'Roboto', Arial, sans-serif; font-size: 16px; font-weight: 500;">
-                                ${pl.label.split(' : ')[1] || pl.label}
-                            </span>
-                        </a>
-                    `;
+            const gridStyle = 'display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 20px; margin-bottom: 40px;';
+
+            // Pins Section
+            const validPins = data.pinnedVideos.filter(p => p);
+            if (validPins.length > 0) {
+                feedHTML += `<h2 class="custom-section-header" style="margin-bottom: 24px; color: #3ea6ff;">★ Pinned Videos</h2><div style="${gridStyle}">`;
+                validPins.forEach(v => {
+                    feedHTML += `<div class="custom-video-wrapper"><a href="${v.link}" class="custom-video-link" style="display: flex; flex-direction: column; gap: 12px; text-decoration: none;">
+                        <img src="${v.thumbnail}" style="width:100%; border-radius:12px; border:2px solid #3ea6ff; aspect-ratio:16/9; object-fit:cover; background:#222;">
+                        <span style="color:white; font-size:16px; font-weight:500;">${v.title}</span></a></div>`;
                 });
                 feedHTML += `</div>`;
             }
 
-            if (channels.length > 0) {
-                const borderTop = playlists.length > 0 ? 'border-top: 1px solid var(--yt-spec-10-percent-layer); padding-top: 30px;' : '';
-                feedHTML += `<h2 class="custom-section-header" style="${borderTop} margin-bottom: 24px;">Your Channels</h2>`;
-
-                const localVideoDB = await syncVideoDatabase(channels);
-                let channelDataStore = [];
-
-                channels.forEach(source => {
-                    let dbVideos = localVideoDB[source.id] || [];
-                    let validVideos = dbVideos.filter(v => !hiddenLinks.includes(v.link));
-                    validVideos = validVideos.sort(() => Math.random() - 0.5);
-                    validVideos = validVideos.slice(0, vidLimit);
-                    channelDataStore.push({ source: source, videos: validVideos });
+            // Playlists Section
+            const playlists = data.sources.filter(s => s.type === 'playlist');
+            if (playlists.length > 0) {
+                feedHTML += `<h2 class="custom-section-header">Your Playlists</h2><div style="${gridStyle}">`;
+                playlists.forEach(pl => {
+                    feedHTML += `<a href="/playlist?list=${pl.id}" style="display: flex; flex-direction: column; gap: 12px; text-decoration: none;">
+                        <img src="${pl.thumbnail || 'https://i.ytimg.com/vi/default/hqdefault.jpg'}" style="width:100%; border-radius:12px; aspect-ratio:16/9; object-fit:cover; background:#222;">
+                        <span style="color:white; font-size:16px; font-weight:500;">${pl.label}</span></a>`;
                 });
+                feedHTML += `</div>`;
+            }
+
+            // Channels Section
+            const channels = data.sources.filter(s => s.type === 'channel');
+            if (channels.length > 0) {
+                feedHTML += `<h2 class="custom-section-header">Your Channels</h2>`;
+                const localVideoDB = await syncVideoDatabase(channels);
 
                 feedHTML += `<div class="channel-scroll-row">`;
-                channelDataStore.forEach(data => {
-                    const watchedVideos = data.videos.filter(v => visitedLinks.includes(v.link)).length;
-                    const progressPercent = data.videos.length === 0 ? 0 : (watchedVideos / data.videos.length) * 100;
-                    const avatarUrl = data.source.avatarUrl || 'https://www.gravatar.com/avatar/0000?d=mp';
-
-                    feedHTML += `
-                        <div class="channel-avatar-wrapper">
-                            <a href="/channel/${data.source.id}" style="display:flex; justify-content:center; text-decoration:none;">
-                                <div class="avatar-ring" data-channel="${data.source.id}" style="background: conic-gradient(#ff0000 ${progressPercent}%, var(--yt-spec-10-percent-layer) 0deg);">
-                                    <img src="${avatarUrl}" class="avatar-img">
-                                    <div class="fetch-more-container">
-                                        <button class="fetch-btn" data-id="${data.source.id}">Fetch</button>
-                                    </div>
-                                </div>
-                            </a>
-                            <span class="channel-name-txt">${data.source.label}</span>
-                        </div>
-                    `;
+                channels.forEach(c => {
+                    feedHTML += `<div class="channel-avatar-wrapper">
+                        <a href="/channel/${c.id}" style="display:flex; justify-content:center; text-decoration:none;">
+                            <div class="avatar-ring" data-channel="${c.id}" style="background:var(--yt-spec-10-percent-layer);">
+                                <img src="${c.avatarUrl}" class="avatar-img">
+                                <div class="fetch-more-container"><button class="fetch-btn" data-id="${c.id}">Fetch</button></div>
+                            </div>
+                        </a>
+                        <span class="channel-name-txt">${c.label.substring(0,12)}</span>
+                    </div>`;
                 });
-                feedHTML += `</div>`;
-
-                globalUnshuffledVideos = [];
-                channelDataStore.forEach(data => globalUnshuffledVideos.push(...data.videos));
-                globalUnshuffledVideos.sort(() => Math.random() - 0.5);
-
-                feedHTML += `<div id="channel-video-grid-container">`;
-                feedHTML += renderVideoGrid(globalUnshuffledVideos, visitedLinks);
-                feedHTML += `</div>`;
+                feedHTML += `</div><div id="channel-video-grid-container"></div>`;
             }
 
-            cachedFeedHTML = feedHTML;
-            lastFetchTime = Date.now();
             customFeed.innerHTML = feedHTML;
+            refreshChannelsGridOnly();
             document.getElementById('custom-refresh-btn').onclick = forceRefresh;
+            lastFetchTime = Date.now();
             isFetching = false;
         });
     });
 }
 
-window.addEventListener('yt-navigate-finish', hijackFeed);
-if (document.body) hijackFeed(); else document.addEventListener('DOMContentLoaded', hijackFeed);
-
-function waitForElement(selector) {
-    return new Promise(resolve => {
-        if (document.querySelector(selector)) return resolve(document.querySelector(selector));
-        const observer = new MutationObserver(() => {
-            if (document.querySelector(selector)) { observer.disconnect(); resolve(document.querySelector(selector)); }
-        });
-        observer.observe(document.documentElement, { childList: true, subtree: true });
+// --- 8. HELPERS & LISTENERS ---
+function waitForElement(s) {
+    return new Promise(r => {
+        if (document.querySelector(s)) return r(document.querySelector(s));
+        const obs = new MutationObserver(() => { if (document.querySelector(s)) { obs.disconnect(); r(document.querySelector(s)); } });
+        obs.observe(document.documentElement, { childList: true, subtree: true });
     });
 }
+
+window.addEventListener('yt-navigate-finish', hijackFeed);
+if (document.body) hijackFeed(); else document.addEventListener('DOMContentLoaded', hijackFeed);
