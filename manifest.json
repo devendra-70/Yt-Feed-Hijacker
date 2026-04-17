@@ -3,7 +3,7 @@
   "name": "YouTube Feed Hijacker",
   "version": "2.0",
   "description": "Replaces the YouTube homepage with a custom feed from specific channels or playlists.",
-  "permissions": ["storage"],
+  "permissions": ["storage", "unlimitedStorage"],
   "host_permissions": ["*://*.youtube.com/*"],
   "action": {
     "default_popup": "popup.html"
