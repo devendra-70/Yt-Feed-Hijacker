@@ -10,61 +10,95 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     addBtn.addEventListener('click', async () => {
-        let inputValue = input.value.trim();
-        if (!inputValue) return;
+        let url = input.value.trim();
+        if (!url) return;
 
-        status.textContent = "Processing...";
-        let sourceObj = null;
+        status.textContent = "Analyzing link...";
+        let type = null;
+        let extractedId = null;
 
-        // Is it a playlist?
-        if (inputValue.startsWith('PL') || inputValue.includes('list=')) {
-            let playlistId = inputValue.includes('list=') ? new URLSearchParams(inputValue.split('?')[1]).get('list') : inputValue;
-            sourceObj = { type: 'playlist', id: playlistId, label: `Playlist: ${playlistId}` };
-        }
-        // Is it a channel handle?
-        else if (inputValue.startsWith('@')) {
+        // 1. URL Parsing Logic
+        if (url.includes('list=')) {
+            type = 'playlist';
+            extractedId = new URL(url).searchParams.get('list');
+        } else if (url.includes('@')) {
+            type = 'channel';
+            const handle = url.substring(url.indexOf('@')).split('/')[0].split('?')[0];
             try {
-                // Fetch the channel page to find the hidden Channel ID
-                const res = await fetch(`https://www.youtube.com/${inputValue}`);
+                // Fetch channel page to get the UC... ID
+                const res = await fetch(`https://www.youtube.com/${handle}`);
                 const text = await res.text();
                 const match = text.match(/"externalId":"(UC[^"]+)"/);
-                if (match && match[1]) {
-                    sourceObj = { type: 'channel', id: match[1], label: inputValue };
-                } else {
-                    status.textContent = "Could not find channel ID.";
-                    return;
-                }
+                if (match && match[1]) extractedId = match[1];
             } catch (e) {
-                status.textContent = "Error finding channel.";
+                status.textContent = "Could not resolve channel handle.";
                 return;
             }
-        } else {
-            status.textContent = "Enter an @handle or Playlist ID.";
+        } else if (url.includes('/channel/')) {
+            type = 'channel';
+            extractedId = url.split('/channel/')[1].split('/')[0].split('?')[0];
+        }
+
+        if (!extractedId) {
+            status.textContent = "Invalid URL. Please paste a channel or playlist link.";
             return;
         }
 
-        if (sourceObj) {
+        status.textContent = "Fetching details...";
+
+        // 2. Fetch Metadata from RSS
+        try {
+            const rssUrl = type === 'playlist'
+                ? `https://www.youtube.com/feeds/videos.xml?playlist_id=${extractedId}`
+                : `https://www.youtube.com/feeds/videos.xml?channel_id=${extractedId}`;
+
+            const res = await fetch(rssUrl);
+            if (!res.ok) throw new Error("RSS Failed");
+
+            const text = await res.text();
+            const xml = new DOMParser().parseFromString(text, "text/xml");
+
+            const feedTitle = xml.querySelector("feed > title").textContent;
+            const authorName = xml.querySelector("feed > author > name") ? xml.querySelector("feed > author > name").textContent : "Unknown";
+
+            // Grab the thumbnail of the first video to use as the playlist cover
+            let thumbnail = "";
+            const firstEntry = xml.querySelector("entry");
+            if(firstEntry) {
+                const media = firstEntry.getElementsByTagNameNS('*', 'thumbnail')[0];
+                if(media) thumbnail = media.getAttribute('url');
+            }
+
+            // Format the label based on your request
+            const label = type === 'playlist' ? `${authorName} : ${feedTitle}` : feedTitle;
+
+            const sourceObj = { type, id: extractedId, label, thumbnail };
+
+            // 3. Save to Chrome Storage
             chrome.storage.sync.get({ sources: [] }, (data) => {
                 const sources = data.sources;
-                // Avoid duplicates
                 if (!sources.find(s => s.id === sourceObj.id)) {
                     sources.push(sourceObj);
                     chrome.storage.sync.set({ sources: sources }, () => {
                         addListItem(sourceObj);
                         input.value = '';
-                        status.textContent = "Added!";
+                        status.textContent = "Added successfully!";
                         setTimeout(() => status.textContent = "", 2000);
                     });
                 } else {
-                    status.textContent = "Already added.";
+                    status.textContent = "Already in your feed.";
                 }
             });
+
+        } catch (e) {
+            status.textContent = "Error fetching YouTube data.";
+            console.error(e);
         }
     });
 
     function addListItem(source) {
         const li = document.createElement('li');
-        li.textContent = source.label;
+        li.innerHTML = `<span>${source.label} <br><small style="color:gray; font-weight:normal;">${source.type.toUpperCase()}</small></span>`;
 
         const removeSpan = document.createElement('span');
         removeSpan.textContent = 'X';
@@ -81,4 +115,4 @@ document.addEventListener('DOMContentLoaded', () => {
         li.appendChild(removeSpan);
         list.appendChild(li);
     }
-});
+});``
