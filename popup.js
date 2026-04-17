@@ -25,7 +25,6 @@ document.addEventListener('DOMContentLoaded', () => {
             type = 'channel';
             const handle = url.substring(url.indexOf('@')).split('/')[0].split('?')[0];
             try {
-                // Fetch channel page to get the UC... ID
                 const res = await fetch(`https://www.youtube.com/${handle}`);
                 const text = await res.text();
                 const match = text.match(/"externalId":"(UC[^"]+)"/);
@@ -61,7 +60,6 @@ document.addEventListener('DOMContentLoaded', () => {
             const feedTitle = xml.querySelector("feed > title").textContent;
             const authorName = xml.querySelector("feed > author > name") ? xml.querySelector("feed > author > name").textContent : "Unknown";
 
-            // Grab the thumbnail of the first video to use as the playlist cover
             let thumbnail = "";
             const firstEntry = xml.querySelector("entry");
             if(firstEntry) {
@@ -69,7 +67,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(media) thumbnail = media.getAttribute('url');
             }
 
-            // Format the label based on your request
             const label = type === 'playlist' ? `${authorName} : ${feedTitle}` : feedTitle;
 
             const sourceObj = { type, id: extractedId, label, thumbnail };
@@ -115,4 +112,4 @@ document.addEventListener('DOMContentLoaded', () => {
         li.appendChild(removeSpan);
         list.appendChild(li);
     }
-});``
+});
